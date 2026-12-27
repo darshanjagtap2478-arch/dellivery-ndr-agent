@@ -3,7 +3,7 @@
 Autonomous, multilingual Non-Delivery Report (NDR) resolution agent built with **FastAPI**, **Google Gemini (`gemini-3.5-flash-lite`)**, and **SQLite** for Dellivery Logistics.
 
 - **Repository:** `https://github.com/darshanjagtap2478-arch/dellivery-ndr-agent`
-- **Live Operations Console & API:** `https://dellivery-ndr-agent.onrender.com` *(update if Render assigns a suffix)*
+- **Live Operations Console & API:** `https://onrender.com` *(update if Render assigns a suffix)*
 
 ---
 
