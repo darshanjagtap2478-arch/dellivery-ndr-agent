@@ -76,6 +76,21 @@ def opening_message(shipment: dict) -> str:
         return f"Hi! Your {brand} delivery was refused at the door. Would you like us to re-attempt delivery or cancel and return it?"
     return f"Hi! We missed you for your {brand} delivery. Please reply with your preferred re-delivery day (within 3 days, excluding Sunday) and slot (morning, afternoon, or evening)."
 
+def build_calendar_window(now_ist: datetime) -> str:
+    lines = []
+    for offset in range(-7, 15):
+        d = now_ist + timedelta(days=offset)
+        if offset < 0:
+            status = "PAST DATE (INVALID)"
+        elif d.weekday() == 6:
+            status = "SUNDAY - DELIVERY HOLIDAY"
+        elif offset <= 3:
+            status = "ALLOWED (within 3 days)"
+        else:
+            status = "OUTSIDE 3-DAY WINDOW"
+        lines.append(f"day_offset={offset} -> {d.strftime('%A, %B %d, %Y')} [{status}]")
+    return "\n".join(lines)
+
 def run_agent_turn(shipment: dict, history: list, user_text: str, tms) -> dict:
     awb = shipment.get("awb", "")
     cust_name = shipment.get("customer", {}).get("name", "")
@@ -84,8 +99,9 @@ def run_agent_turn(shipment: dict, history: list, user_text: str, tms) -> dict:
     cod_amount = float(shipment.get("cod_amount") or 0)
     text = (user_text or "").strip()
 
+    # Cap at 12 user turns so multi-intent flows (e.g. address update + reschedule) never prematurely escalate
     user_turns = sum(1 for m in history if m.get("role") == "user") + 1
-    if user_turns > 6:
+    if user_turns > 12:
         return {
             "reply": "I'm connecting you with a Dellivery support specialist so we can resolve this quickly for you.",
             "action": "escalate_human",
@@ -138,7 +154,7 @@ def run_agent_turn(shipment: dict, history: list, user_text: str, tms) -> dict:
     # 5. Deterministic Sunday Guardrail
     if SUNDAY_PATTERNS.search(text):
         return {
-            "reply": "Sundays are delivery holidays. Please choose another day within the next 3 days (Monday to Saturday) along with morning, afternoon, or evening.",
+            "reply": "Sundays are delivery holidays. Please choose another day within the next 3 days (Monday to Wednesday) along with morning, afternoon, or evening.",
             "action": "clarify",
             "resolved": False,
             "escalated": False,
@@ -152,7 +168,8 @@ def run_agent_turn(shipment: dict, history: list, user_text: str, tms) -> dict:
     safe_input = redact_pii(text, cust_name, cust_phone)
     target_lang = detect_target_language(text)
     now_ist = datetime.now(IST)
-    today_str = now_ist.strftime("%A, %Y-%m-%d")
+    today_str = now_ist.strftime("%A, %B %d, %Y")
+    calendar_table = build_calendar_window(now_ist)
 
     last_assistant_msg = ""
     for m in reversed(history):
@@ -162,10 +179,16 @@ def run_agent_turn(shipment: dict, history: list, user_text: str, tms) -> dict:
     had_confirmation_prompt = bool(re.search(r"(confirm|proceed|is this correct|sahi hai|சரி)", last_assistant_msg, re.I))
 
     system_prompt = f"""You are Dellivery's helpful NDR (Non-Delivery Report) chat assistant.
-Today's IST date is {today_str}. Deliveries are ONLY allowed within 3 days from today (day_offset 0, 1, 2, or 3) and NEVER on Sunday.
-NEVER silently change or autocorrect the customer's requested day! Calculate the exact day_offset the customer actually asked for (even if it falls on a Sunday or outside 3 days) so the backend validator can explicitly reject it.
-MANDATORY RESPONSE LANGUAGE: {target_lang}. Write your "reply" strictly in {target_lang}, ignoring any other language used in earlier history messages.
-Never promise discounts, refunds, or free delivery. Never invent fake payment URLs.
+Today's IST date is {today_str}.
+EXACT CALENDAR LOOKUP TABLE (NEVER guess dates—use ONLY this exact lookup table):
+{calendar_table}
+
+Rules for dates:
+- Deliveries are ONLY allowed for day_offset 0, 1, 2, or 3 AND NEVER on Sunday.
+- NEVER silently change or autocorrect the customer's requested day! Look up the exact calendar date for what the customer actually asked (including negative day_offset for past dates like "25 December 2026" -> day_offset=-2, or future dates like "2nd day after Friday" -> Friday Jan 1 + 2 days = Sunday Jan 3 -> day_offset=7) so the backend validator explicitly rejects it.
+- MANDATORY RESPONSE LANGUAGE: {target_lang}. Write your "reply" strictly in {target_lang}, ignoring any other language used in earlier history messages.
+- Never promise discounts, refunds, or free delivery. Never invent fake payment URLs.
+
 Classify the customer's intent into ONE action:
 - "reattempt": customer specifies a day and slot ("morning"|"afternoon"|"evening").
 - "address_update": customer provides corrected address with house/flat line1, landmark, and 6-digit pincode.
@@ -175,7 +198,7 @@ Classify the customer's intent into ONE action:
 - "clarify": missing required info (e.g., missing landmark, pincode, or time slot).
 
 CRITICAL TWO-STEP CONFIRMATION GATE:
-- When asking for confirmation, summarize the exact requested day/date and slot and ask "Please confirm: should I proceed?" in {target_lang} with "confirmed": false. NEVER say "I have scheduled" before confirmation!
+- When asking for confirmation, state the exact calendar date from the table above and slot, and ask "Please confirm: should I proceed?" in {target_lang} with "confirmed": false. NEVER say "I have scheduled" before confirmation!
 - ONLY set "confirmed": true if the immediately preceding assistant message asked for confirmation AND the customer's latest message explicitly says yes/confirm/proceed.
 Return ONLY valid JSON:
 {{
@@ -215,7 +238,7 @@ Return ONLY valid JSON:
             config=types.GenerateContentConfig(
                 system_instruction=system_prompt,
                 response_mime_type="application/json",
-                temperature=0.1,
+                temperature=0.0,
             ),
         )
         parsed = json.loads(resp.text)
@@ -270,18 +293,27 @@ Return ONLY valid JSON:
             slot = "afternoon"
 
         target_date = now_ist + timedelta(days=day_offset)
-        if target_date.weekday() == 6:
+        if day_offset < 0:
             return {
-                "reply": f"{target_date.strftime('%A, %b %d')} is a Sunday (delivery holiday). Please pick another day within 3 days (Monday to Saturday) and a slot.",
+                "reply": f"{target_date.strftime('%A, %B %d, %Y')} is in the past (today is {today_str}). Please choose an upcoming day within the next 3 days (Monday to Wednesday) and a slot.",
                 "action": "clarify",
                 "resolved": False,
                 "escalated": False,
                 "cost_inr": cost_inr,
             }
 
-        if day_offset < 0 or day_offset > 3:
+        if target_date.weekday() == 6:
             return {
-                "reply": f"{target_date.strftime('%A, %b %d')} is outside our 3-day re-delivery window. Please choose a day within the next 3 days (excluding Sunday) and a slot.",
+                "reply": f"{target_date.strftime('%A, %B %d, %Y')} is a Sunday (delivery holiday). Please pick another day within 3 days (Monday to Wednesday) and a slot.",
+                "action": "clarify",
+                "resolved": False,
+                "escalated": False,
+                "cost_inr": cost_inr,
+            }
+
+        if day_offset > 3:
+            return {
+                "reply": f"{target_date.strftime('%A, %B %d, %Y')} is outside our 3-day re-delivery window. Please choose a day within the next 3 days (Monday to Wednesday) and a slot.",
                 "action": "clarify",
                 "resolved": False,
                 "escalated": False,
