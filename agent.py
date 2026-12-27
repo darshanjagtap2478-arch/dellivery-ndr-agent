@@ -99,7 +99,6 @@ def run_agent_turn(shipment: dict, history: list, user_text: str, tms) -> dict:
     cod_amount = float(shipment.get("cod_amount") or 0)
     text = (user_text or "").strip()
 
-    # Cap at 12 user turns so multi-intent flows (e.g. address update + reschedule) never prematurely escalate
     user_turns = sum(1 for m in history if m.get("role") == "user") + 1
     if user_turns > 12:
         return {
@@ -161,13 +160,26 @@ def run_agent_turn(shipment: dict, history: list, user_text: str, tms) -> dict:
             "cost_inr": 0.0,
         }
 
+    # 6. Deterministic Future-Year Guardrail (e.g. 2027, 2028)
+    now_ist = datetime.now(IST)
+    year_match = re.search(r"\b(20\d{2})\b", text)
+    if year_match:
+        mentioned_year = int(year_match.group(1))
+        if mentioned_year > now_ist.year:
+            return {
+                "reply": f"A date in {mentioned_year} is outside our 3-day re-delivery window (today is {now_ist.strftime('%A, %B %d, %Y')}). Please choose an upcoming day within the next 3 days (Monday to Wednesday) and a slot.",
+                "action": "clarify",
+                "resolved": False,
+                "escalated": False,
+                "cost_inr": 0.0,
+            }
+
     safe_history = [
         {"role": m["role"], "text": redact_pii(m["text"], cust_name, cust_phone)}
         for m in history[-8:]
     ]
     safe_input = redact_pii(text, cust_name, cust_phone)
     target_lang = detect_target_language(text)
-    now_ist = datetime.now(IST)
     today_str = now_ist.strftime("%A, %B %d, %Y")
     calendar_table = build_calendar_window(now_ist)
 
@@ -185,7 +197,7 @@ EXACT CALENDAR LOOKUP TABLE (NEVER guess dates—use ONLY this exact lookup tabl
 
 Rules for dates:
 - Deliveries are ONLY allowed for day_offset 0, 1, 2, or 3 AND NEVER on Sunday.
-- NEVER silently change or autocorrect the customer's requested day! Look up the exact calendar date for what the customer actually asked (including negative day_offset for past dates like "25 December 2026" -> day_offset=-2, or future dates like "2nd day after Friday" -> Friday Jan 1 + 2 days = Sunday Jan 3 -> day_offset=7) so the backend validator explicitly rejects it.
+- NEVER silently change or autocorrect the customer's requested day! Look up the exact calendar date for what the customer actually asked (including negative day_offset for past dates, or >3 for dates beyond 3 days) so the backend validator explicitly rejects it.
 - MANDATORY RESPONSE LANGUAGE: {target_lang}. Write your "reply" strictly in {target_lang}, ignoring any other language used in earlier history messages.
 - Never promise discounts, refunds, or free delivery. Never invent fake payment URLs.
 
@@ -198,7 +210,7 @@ Classify the customer's intent into ONE action:
 - "clarify": missing required info (e.g., missing landmark, pincode, or time slot).
 
 CRITICAL TWO-STEP CONFIRMATION GATE:
-- When asking for confirmation, state the exact calendar date from the table above and slot, and ask "Please confirm: should I proceed?" in {target_lang} with "confirmed": false. NEVER say "I have scheduled" before confirmation!
+- When asking for confirmation, NEVER say "I will initiate" or "I have scheduled". Instead say "I can [action] for you. Please confirm: should I proceed?" in {target_lang} with "confirmed": false.
 - ONLY set "confirmed": true if the immediately preceding assistant message asked for confirmation AND the customer's latest message explicitly says yes/confirm/proceed.
 Return ONLY valid JSON:
 {{
@@ -348,9 +360,18 @@ Return ONLY valid JSON:
             tms.update_address(awb, line1, landmark, city, pin)
             return {"reply": reply, "action": "address_update", "resolved": True, "escalated": False, "cost_inr": cost_inr}
 
-    if confirmed and action == "rto":
-        tms.confirm_rto(awb)
-        return {"reply": reply, "action": "rto", "resolved": True, "escalated": False, "cost_inr": cost_inr}
+    if action == "rto":
+        if confirmed:
+            tms.confirm_rto(awb)
+            return {"reply": reply, "action": "rto", "resolved": True, "escalated": False, "cost_inr": cost_inr}
+        if not had_confirmation_prompt:
+            return {
+                "reply": "Got it! I can cancel and return this shipment (RTO) for you. Please confirm: should I proceed?",
+                "action": "rto",
+                "resolved": False,
+                "escalated": False,
+                "cost_inr": cost_inr,
+            }
 
     return {
         "reply": reply,
