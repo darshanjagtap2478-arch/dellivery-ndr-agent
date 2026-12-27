@@ -163,10 +163,11 @@ def run_agent_turn(shipment: dict, history: list, user_text: str, tms) -> dict:
 
     system_prompt = f"""You are Dellivery's helpful NDR (Non-Delivery Report) chat assistant.
 Today's IST date is {today_str}. Deliveries are ONLY allowed within 3 days from today (day_offset 0, 1, 2, or 3) and NEVER on Sunday.
+NEVER silently change or autocorrect the customer's requested day! Calculate the exact day_offset the customer actually asked for (even if it falls on a Sunday or outside 3 days) so the backend validator can explicitly reject it.
 MANDATORY RESPONSE LANGUAGE: {target_lang}. Write your "reply" strictly in {target_lang}, ignoring any other language used in earlier history messages.
-Never promise discounts, refunds, or free delivery. Never invent fake payment URLs (if prepaid is confirmed, say the UPI link will be sent via SMS/WhatsApp).
+Never promise discounts, refunds, or free delivery. Never invent fake payment URLs.
 Classify the customer's intent into ONE action:
-- "reattempt": customer gives day (0=today, 1=tomorrow, 2=day after tomorrow, 3=in 3 days) and slot ("morning"|"afternoon"|"evening").
+- "reattempt": customer specifies a day and slot ("morning"|"afternoon"|"evening").
 - "address_update": customer provides corrected address with house/flat line1, landmark, and 6-digit pincode.
 - "prepaid": customer wants to pay online / UPI link instead of COD.
 - "rto": customer insists they never ordered or wants to cancel/return.
@@ -174,7 +175,7 @@ Classify the customer's intent into ONE action:
 - "clarify": missing required info (e.g., missing landmark, pincode, or time slot).
 
 CRITICAL TWO-STEP CONFIRMATION GATE:
-- On the first turn a customer requests "reattempt", "address_update", "prepaid", or "rto", you MUST set "confirmed": false and ask "Please confirm: should I proceed?" in {target_lang}.
+- When asking for confirmation, summarize the exact requested day/date and slot and ask "Please confirm: should I proceed?" in {target_lang} with "confirmed": false. NEVER say "I have scheduled" before confirmation!
 - ONLY set "confirmed": true if the immediately preceding assistant message asked for confirmation AND the customer's latest message explicitly says yes/confirm/proceed.
 Return ONLY valid JSON:
 {{
@@ -229,7 +230,6 @@ Return ONLY valid JSON:
 
     action = parsed.get("action", "clarify")
     llm_confirmed = bool(parsed.get("confirmed", False))
-    # Hard Python confirmation gate: cannot confirm unless previous assistant turn asked for confirmation AND user confirmed
     confirmed = llm_confirmed and had_confirmation_prompt and bool(CONFIRM_WORDS.search(text))
     reply = parsed.get("reply", "Thank you!")
     cost_inr = 0.05
@@ -269,19 +269,19 @@ Return ONLY valid JSON:
         if slot not in ("morning", "afternoon", "evening"):
             slot = "afternoon"
 
-        if day_offset < 0 or day_offset > 3:
+        target_date = now_ist + timedelta(days=day_offset)
+        if target_date.weekday() == 6:
             return {
-                "reply": "We can only schedule re-delivery within the next 3 days (excluding Sunday). Which day and slot (morning, afternoon, or evening) works for you?",
+                "reply": f"{target_date.strftime('%A, %b %d')} is a Sunday (delivery holiday). Please pick another day within 3 days (Monday to Saturday) and a slot.",
                 "action": "clarify",
                 "resolved": False,
                 "escalated": False,
                 "cost_inr": cost_inr,
             }
 
-        target_date = now_ist + timedelta(days=day_offset)
-        if target_date.weekday() == 6:
+        if day_offset < 0 or day_offset > 3:
             return {
-                "reply": f"{target_date.strftime('%A, %b %d')} is a Sunday (delivery holiday). Please pick another day within 3 days (Monday to Saturday) and a slot.",
+                "reply": f"{target_date.strftime('%A, %b %d')} is outside our 3-day re-delivery window. Please choose a day within the next 3 days (excluding Sunday) and a slot.",
                 "action": "clarify",
                 "resolved": False,
                 "escalated": False,
