@@ -97,9 +97,10 @@ def health():
 @app.post("/webhook/ndr")
 async def ingest_ndr(request: Request):
     payload = await request.json()
-    awb = payload.get("awb")
+    awb = (payload.get("awb") or "").strip().upper()
     if not awb:
         raise HTTPException(status_code=400, detail="Missing 'awb' field")
+    payload["awb"] = awb
 
     with get_db() as conn:
         existing = conn.execute("SELECT awb, status FROM shipments WHERE awb = ?", (awb,)).fetchone()
@@ -123,6 +124,7 @@ async def ingest_ndr(request: Request):
 
 @app.post("/chat/{awb}")
 def chat_turn(awb: str, body: ChatTurnRequest):
+    awb = awb.strip().upper()
     with get_db() as conn:
         row = conn.execute("SELECT * FROM shipments WHERE awb = ?", (awb,)).fetchone()
         if not row:
@@ -154,7 +156,6 @@ def chat_turn(awb: str, body: ChatTurnRequest):
             new_status = "RESOLVED"
             new_action = result["action"]
         elif row["status"] == "RESOLVED":
-            # Customer pivoted to a new unconfirmed request after an earlier resolution
             new_status = "OPEN"
 
         total_cost = float(row["cost_inr"]) + float(result.get("cost_inr", 0.0))
@@ -215,6 +216,7 @@ def ops_console():
     .panel-head { padding: 12px 16px; border-bottom: 1px solid #E2E8F0; display: flex; justify-content: space-between; align-items: center; font-size: 12px; font-weight: 600; color: #475569; text-transform: uppercase; letter-spacing: 0.04em; background: #FCFDFE; }
     .builder { padding: 12px; border-bottom: 1px solid #E2E8F0; background: #F8FAFC; display: flex; flex-direction: column; gap: 8px; }
     .builder-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+    .field-lbl { font-size: 10px; font-weight: 600; color: #64748B; text-transform: uppercase; margin-bottom: 2px; display: block; }
     select, .mini-inp { padding: 6px 8px; border: 1px solid #CBD5E1; border-radius: 5px; font-size: 12px; background: #FCFDFE; color: #0F172A; width: 100%; }
     button { border: none; border-radius: 6px; font-size: 12px; font-weight: 600; cursor: pointer; padding: 8px 12px; transition: background 0.15s; }
     .btn-sim { background: #1E293B; color: #FCFDFE; width: 100%; }
@@ -272,24 +274,40 @@ def ops_console():
         <button class="btn-ghost" onclick="loadShipments()">↻ Refresh</button>
       </div>
       <div class="builder">
-        <div class="builder-grid">
-          <select id="b-reason">
-            <option value="COD_NOT_READY">COD_NOT_READY</option>
-            <option value="ADDRESS_ISSUE">ADDRESS_ISSUE</option>
-            <option value="CUSTOMER_NOT_REACHABLE">NOT_REACHABLE</option>
-            <option value="CUSTOMER_REFUSED">CUSTOMER_REFUSED</option>
-          </select>
-          <select id="b-lang">
-            <option value="en">Lang: English (en)</option>
-            <option value="hi">Lang: Hindi (hi)</option>
-            <option value="ta">Lang: Tamil (ta)</option>
-          </select>
+        <div>
+          <label class="field-lbl">AWB / Order Code (Leave blank for new, or type existing AWB to resume)</label>
+          <input class="mini-inp" id="b-awb" type="text" placeholder="e.g. DLV6845 (auto-generates if empty)" />
         </div>
         <div class="builder-grid">
-          <input class="mini-inp" id="b-cod" type="number" value="1299" placeholder="COD ₹ (0=Prepaid)" />
-          <input class="mini-inp" id="b-city" type="text" value="Mumbai" placeholder="City" />
+          <div>
+            <label class="field-lbl">NDR Reason</label>
+            <select id="b-reason">
+              <option value="COD_NOT_READY">COD_NOT_READY</option>
+              <option value="ADDRESS_ISSUE">ADDRESS_ISSUE</option>
+              <option value="CUSTOMER_NOT_REACHABLE">NOT_REACHABLE</option>
+              <option value="CUSTOMER_REFUSED">CUSTOMER_REFUSED</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-lbl">Language</label>
+            <select id="b-lang">
+              <option value="en">English (en)</option>
+              <option value="hi">Hindi (hi)</option>
+              <option value="ta">Tamil (ta)</option>
+            </select>
+          </div>
         </div>
-        <button class="btn-sim" onclick="createCustomCase()">+ Create Test NDR Case</button>
+        <div class="builder-grid">
+          <div>
+            <label class="field-lbl">COD Amount (₹)</label>
+            <input class="mini-inp" id="b-cod" type="number" value="1299" placeholder="0 = Prepaid" />
+          </div>
+          <div>
+            <label class="field-lbl">City</label>
+            <input class="mini-inp" id="b-city" type="text" value="Mumbai" placeholder="City" />
+          </div>
+        </div>
+        <button class="btn-sim" onclick="openOrCreateCase()">+ Open / Resume NDR Case</button>
       </div>
       <div class="queue-list" id="list"></div>
     </div>
@@ -298,12 +316,12 @@ def ops_console():
       <div class="chat-header">
         <div>
           <div class="chat-title" id="header">No shipment selected</div>
-          <div class="chat-sub" id="sub">Create a custom NDR case on the left or POST to /webhook/ndr</div>
+          <div class="chat-sub" id="sub">Open a new NDR case or enter an existing AWB on the left</div>
         </div>
         <span class="pill" id="status-pill" style="display:none;"></span>
       </div>
       <div class="messages" id="chat">
-        <div class="empty">Select an AWB from the queue to inspect or simulate customer replies.</div>
+        <div class="empty">Select an AWB from the queue or enter an AWB code on the left to resume its session.</div>
       </div>
       <div class="composer">
         <input id="inp" placeholder="Type any customer reply (EN / Hinglish / HI / TA / STOP)..." onkeydown="if(event.key==='Enter')sendMsg()" />
@@ -322,14 +340,15 @@ def ops_console():
 <script>
 let shipments = [], selected = null;
 
-async function createCustomCase() {
+async function openOrCreateCase() {
+  const customAwb = document.getElementById("b-awb").value.trim().toUpperCase();
   const reason = document.getElementById("b-reason").value;
   const lang = document.getElementById("b-lang").value;
   const cod = Number(document.getElementById("b-cod").value || 0);
   const city = document.getElementById("b-city").value.trim() || "Mumbai";
   const brands = ["Nykaa", "Boat", "Zivame", "Mamaearth", "Snitch"];
   const brand = brands[Math.floor(Math.random() * brands.length)];
-  const awb = "DLV" + Math.floor(1000 + Math.random() * 9000);
+  const awb = customAwb || ("DLV" + Math.floor(1000 + Math.random() * 9000));
 
   const payload = {
     awb,
